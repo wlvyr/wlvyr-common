@@ -1,0 +1,104 @@
+# VERIFIED (docs): npm trusted publishing on GitLab needs GitLab.com shared runners and
+#   id_tokens aud "npm:registry.npmjs.org". The npm policy's "Top-level CI file path" is the root .gitlab-ci.yml.
+# VERIFIED: dotenv variables work in runner-expanded keywords, not in rules.
+# UNVERIFIED (first run will tell): git and curl in the node image, the tag block
+# GitLab uses the LOWEST version in engines.node (first version number in the string).
+stages: [prepare, test, detect, publish]
+
+.javascript-test-rules: &javascript-test-rules
+  # Merge requests: run the tests only for merge requests into develop or master.
+  # - To test merge requests into every branch, remove the "&& (...)" part.
+  # - With "Pipelines must succeed" on (Settings > Merge requests), a merge request without
+  #   a pipeline cannot merge. Merge requests into other branches then cannot merge either,
+  #   unless the optional merge-request-no-tests job in .gitlab-ci.yml is uncommented.
+  - if: $CI_PIPELINE_SOURCE == "merge_request_event" && ($CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "develop" || $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "master")
+  
+  - if: $CI_COMMIT_BRANCH == "develop" || $CI_COMMIT_BRANCH == "master"
+
+.javascript-master-rules: &javascript-master-rules
+  - if: $CI_COMMIT_BRANCH == "master"
+
+node-version:
+  stage: prepare
+  image: node:lts   # only reads package.json
+  rules: *javascript-test-rules
+  script:
+    - v=$(node -p "require('./package.json').engines?.node ?? ''" | grep -oE '[0-9]+(\.[0-9]+){0,2}' | head -1 || true)
+    - '[ -n "$v" ] || { echo "Set engines.node in package.json, e.g. >=22.14.0" >&2; exit 1; }'
+    - echo "NODE_VERSION=$v" > node.env
+    - cat node.env
+  artifacts:
+    reports:
+      dotenv: node.env
+
+javascript-test:
+  stage: test
+  image: node:${NODE_VERSION}
+  needs: [node-version]
+  rules: *javascript-test-rules
+  script:
+    - npm ci
+    - npm test
+
+javascript-detect:
+  stage: detect
+  image: node:${NODE_VERSION}
+  needs: [node-version, javascript-test]   # needs: test keeps "tests first"
+  rules: *javascript-master-rules
+  script:
+    - bash scripts/javascript-detect-releases.sh publish > publish.txt
+    # Deploy detection asks GitLab whether the deploy tag exists. The job token can read the repository (it cannot push).
+    - TAG_REMOTE="https://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git" bash scripts/javascript-detect-releases.sh deploy > deploy.txt
+    - echo "Packages to publish:"; cat publish.txt
+    - echo "Applications to deploy:"; cat deploy.txt
+  artifacts:
+    paths: [publish.txt, deploy.txt]
+
+# ===== LIBRARY: publish (npm) =====
+# Keep for libraries and "both". Delete for application-only repositories.
+javascript-publish:
+  stage: publish
+  image: node:${NODE_VERSION}
+  needs: [node-version, javascript-detect]
+  rules:
+    - if: $CI_COMMIT_BRANCH == "master"
+      when: manual
+      allow_failure: true
+  id_tokens:
+    NPM_ID_TOKEN:
+      aud: "npm:registry.npmjs.org"
+    SIGSTORE_ID_TOKEN:
+      aud: sigstore
+  script:
+    - if [ ! -s publish.txt ]; then echo "Nothing to publish"; exit 0; fi
+
+    # --- PUSH DISABLED: uncomment on whichever platform should publish ---
+    - npm install -g npm@^11.5.1
+    - npm ci
+    - npm run build-all
+    - |
+      set -e
+      while IFS='|' read -r path id ver; do
+        (cd "$path" && npm stage publish </dev/null)
+      done < publish.txt
+
+    # --- Create publish tags on GitLab (needs masked CI/CD variable TAG_TOKEN) ---
+    # If GitLab is not the main repository, comment this out.
+    - |
+      set -e
+      REMOTE="https://oauth2:${TAG_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git"
+      while IFS='|' read -r path id ver; do
+        tag="$(echo "$id" | sed 's/^@//; s#/#-#g')-v$ver"
+        rc=0
+        git ls-remote --exit-code --tags "$REMOTE" "refs/tags/$tag" >/dev/null 2>&1 || rc=$?
+        if [ "$rc" = "0" ]; then
+          echo "Tag $tag already exists, skipping"
+        elif [ "$rc" = "2" ]; then
+          git tag "$tag"
+          git push "$REMOTE" "refs/tags/$tag"
+          echo "Created tag $tag"
+        else
+          echo "Could not check tag $tag (git exit code $rc); check TAG_TOKEN" >&2
+          exit 1
+        fi
+      done < publish.txt

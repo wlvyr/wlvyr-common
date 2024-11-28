@@ -1,0 +1,32 @@
+# Uncomment in an actual project, and keep only the pipelines for the languages you use.
+# Every pipeline file prefixes its job names with its language (dotnet-test, javascript-test, ...),
+# so they stay unique when several are included. Do not reuse these names for your own jobs.
+include:
+  - local: '.gitlab/pipelines/javascript-pipelines.yml'
+
+# Optional: allow merge requests into other branches to be merged. (approach is unverified)
+#
+# Needed when:
+#   - GitLab's "Pipelines must succeed" is enabled (Settings > Merge requests), and
+#   - merge requests into other branches should still be mergeable.
+#     - happens when a pipeline has a condition similar to: 
+#       $CI_PIPELINE_SOURCE == "merge_request_event" && ($CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "<branch>" || ...)
+#
+# Why:
+#   - A merge request without a pipeline cannot merge.
+#   - The test jobs only run for merge requests into develop and master (see the test rules
+#     in the pipelines files), so merge requests into other branches get no pipeline.
+#
+# Uncomment this job to give them a pipeline that only runs an echo, so they can merge.
+# Leave it commented out if merge requests into other branches should not be mergeable.
+#
+# If you change the tested branches in the test rules, change this rule to match.
+# It must be the exact opposite of the test rule, found in *-pipelines.yml.
+#
+# merge-request-no-tests:
+#   stage: test
+#   image: busybox
+#   rules:
+#     - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME != "develop" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME != "master"
+#   script:
+#     - echo "No tests for merge requests into this branch"
